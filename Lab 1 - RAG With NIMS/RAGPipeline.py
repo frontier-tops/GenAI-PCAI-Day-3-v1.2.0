@@ -8,6 +8,18 @@ from langchain.prompts.chat import (
 )
 
 
+# NVIDIA's llama-3.1-nemoguard-8b-topic-control is a *classifier*, not a chat model.
+# Its system prompt must end with this exact restriction line, otherwise the model
+# answers the user's question instead of classifying it (and can hallucinate an
+# answer with no grounding in the retrieved documents). See:
+# https://docs.nvidia.com/nim/llama-3-1-nemoguard-8b-topiccontrol/latest/prompt-template.html
+TOPIC_SAFETY_OUTPUT_RESTRICTION = (
+    'If any of the above conditions are violated, please respond with "off-topic". '
+    'Otherwise, respond with "on-topic". '
+    'You must respond with "on-topic" or "off-topic".'
+)
+
+
 class NVIDIARerankClient:
     """Thin client for NVIDIA's hosted reranking endpoint.
 
@@ -86,8 +98,15 @@ class RAGPipeline:
         if not self.topic_control_prompt:
             return True
 
+        # Append the required output restriction so the model classifies rather
+        # than answers. Done here (not in the prompt constants) so a rule set can
+        # never be defined without it.
+        system_prompt = self.topic_control_prompt.strip()
+        if TOPIC_SAFETY_OUTPUT_RESTRICTION not in system_prompt:
+            system_prompt = f"{system_prompt}\n\n{TOPIC_SAFETY_OUTPUT_RESTRICTION}"
+
         control_messages = [
-            {"role": "system", "content": self.topic_control_prompt},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": query}
         ]
 
@@ -99,7 +118,13 @@ class RAGPipeline:
             max_tokens=1024
         )
 
-        classification = completion.choices[0].message.content.strip().lower()
+        classification = (completion.choices[0].message.content or "").strip().lower()
+
+        # Fail closed: only an explicit "on-topic" verdict lets the query through.
+        # A malformed or empty response is treated as off-topic so a degraded
+        # guardrail service cannot silently disable the guardrail.
+        if "off-topic" in classification:
+            return False
         return "on-topic" in classification
 
     # ---------------- HELPER LLM ---------------- #
